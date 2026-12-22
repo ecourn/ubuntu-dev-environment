@@ -561,3 +561,83 @@ _DEV_SHELL_DIRECTORY=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 function dev-shell-update {
     bash "$_DEV_SHELL_DIRECTORY/update.bash" "$@"
 }
+
+ghnext() {
+  local data
+
+  data=$(gh api graphql --paginate \
+    -F owner='{owner}' \
+    -F name='{repo}' \
+    -f query='
+    query($owner: String!, $name: String!, $endCursor: String) {
+      repository(owner: $owner, name: $name) {
+        issues(
+          first: 100
+          after: $endCursor
+          states: [OPEN, CLOSED]
+          labels: ["ready-for-agent"]
+          orderBy: {field: CREATED_AT, direction: ASC}
+        ) {
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+          nodes {
+            number
+            title
+            state
+            stateReason
+            parent {
+              number
+            }
+            subIssues(first: 1) {
+              totalCount
+            }
+            issueDependenciesSummary {
+              blockedBy
+            }
+          }
+        }
+      }
+    }' --jq '.data.repository.issues.nodes') || return 1
+
+  jq -sr '
+    add
+    | map(select(
+        .parent != null
+        and .subIssues.totalCount == 0
+        and .stateReason != "NOT_PLANNED"
+      )) as $all
+    | ($all | length) as $total
+    | ($all | map(select(.state == "CLOSED")) | length) as $done
+    | ($all | map(select(.state == "OPEN"))) as $open
+    | ($open | length) as $remaining
+    | ($open | map(select(
+        .issueDependenciesSummary.blockedBy == 0
+      ))) as $ready
+    | ($ready | length) as $available
+    | ($remaining - $available) as $blocked
+    | (if $total > 0
+       then (($done / $total * 10000 | round) / 100)
+       else 0 end) as $progress
+    |
+    if $total == 0 then
+      "⚠️  Aucune sous-issue correspondante."
+    elif $remaining == 0 then
+      "🎉 Toutes les issues sont terminées !"
+    elif $available == 0 then
+      "🔒 Toutes les issues restantes sont bloquées."
+    else
+      "🚀 Prochaine issue",
+      "   #\($ready[0].number) \($ready[0].title)",
+      "   Parent : #\($ready[0].parent.number)"
+    end,
+    "",
+    "📊 Avancement",
+    "   ✅ Terminées    : \($done)/\($total)",
+    "   📋 Restantes    : \($remaining)",
+    "   🟢 Disponibles  : \($available)",
+    "   🔒 Bloquées     : \($blocked)",
+    "   📈 Progression  : \($progress) %"
+  ' <<< "$data"
+}
