@@ -641,3 +641,69 @@ ghnext() {
     "   📈 Progression  : \($progress) %"
   ' <<< "$data"
 }
+
+qtx() {
+    if [[ $# -ne 3 ||
+          ! $1 =~ ^[0-9]+$ ||
+          ! $2 =~ ^[0-9]+$ ||
+          ! $3 =~ ^[0-9]+$ ]]; then
+        echo "Usage : qtx <pourcentage> <jours> <heures>"
+        echo "Exemple : qtx 73 6 5"
+        return 1
+    fi
+
+    LC_ALL=C awk -v reste="$1" -v jours="$2" -v heures="$3" '
+    BEGIN {
+        if (reste > 100 || heures >= 24 || jours + heures == 0) {
+            print "Erreur : vérifie les valeurs renseignées."
+            exit 1
+        }
+
+        # Temps restant
+        total_heures = jours * 24 + heures
+        duree = total_heures / 24
+        periode = duree < 1 ? 1 : duree
+
+        # Marge de 2 %, supprimée les dernières 24 heures
+        marge = (total_heures <= 24) ? 0 : 0.02
+
+        # Calcul des budgets
+        budget = int(reste / periode)
+        reserve = int(reste * marge + 0.999999)
+        conseille = int(reste * (1 - marge) / periode)
+        objectif = reste - conseille
+
+        # Couleurs
+        vert = "\033[1;32m"
+        jaune = "\033[1;33m"
+        rouge = "\033[1;31m"
+        cyan = "\033[1;36m"
+        blanc = "\033[1;37m"
+        reset = "\033[0m"
+
+        # Affichage
+        print ""
+        print cyan "╭──────────────────────────────────────────╮"
+        print      "│          CODEX — SUIVI DU QUOTA          │"
+        print      "╰──────────────────────────────────────────╯" reset
+        print ""
+
+        printf "  Quota restant         %s%d %%%s\n", blanc, reste, reset
+        printf "  Réinitialisation      %d jours et %d heures\n", jours, heures
+        print ""
+
+        printf "  Budget quotidien      %s%d %%%s\n", jaune, budget, reset
+        printf "  Budget conseillé      %s%d %%%s\n", vert, conseille, reset
+        printf "  Réserve de sécurité   %d %%\n", reserve
+        print ""
+
+        if (total_heures <= 24) {
+            printf "  %s🚀 Dernières 24h — Marge désactivée%s\n", vert, reset
+            printf "  %s   Quota utilisable intégralement%s\n", vert, reset
+        } else {
+            printf "  %s🛑 Arrêt conseillé à  %d %% restants%s\n", rouge, objectif, reset
+        }
+
+        print ""
+    }'
+}
