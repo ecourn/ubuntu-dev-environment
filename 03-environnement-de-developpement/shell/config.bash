@@ -642,12 +642,21 @@ ghnext() {
   ' <<< "$data"
 }
 
+# ============================================================
+# CODEX - GESTION DU QUOTA
+# ============================================================
+
+# ------------------------------------------------------------
+# QTX - Calcul manuel
+# Usage : qtx 73 6 5
+# ------------------------------------------------------------
+
 qtx() {
     if [[ $# -ne 3 ||
           ! $1 =~ ^[0-9]+$ ||
           ! $2 =~ ^[0-9]+$ ||
           ! $3 =~ ^[0-9]+$ ]]; then
-        echo "Usage : qtx <pourcentage> <jours> <heures>"
+        echo "Usage : qtx <pourcentage restant> <jours> <heures>"
         echo "Exemple : qtx 73 6 5"
         return 1
     fi
@@ -655,25 +664,20 @@ qtx() {
     LC_ALL=C awk -v reste="$1" -v jours="$2" -v heures="$3" '
     BEGIN {
         if (reste > 100 || heures >= 24 || jours + heures == 0) {
-            print "Erreur : vérifie les valeurs renseignées."
+            print "Erreur : valeurs incorrectes."
             exit 1
         }
 
-        # Temps restant
         total_heures = jours * 24 + heures
         duree = total_heures / 24
         periode = duree < 1 ? 1 : duree
 
-        # Marge de 2 %, supprimée les dernières 24 heures
         marge = (total_heures <= 24) ? 0 : 0.02
 
-        # Calcul des budgets
         budget = int(reste / periode)
-        reserve = int(reste * marge + 0.999999)
         conseille = int(reste * (1 - marge) / periode)
         objectif = reste - conseille
 
-        # Couleurs
         vert = "\033[1;32m"
         jaune = "\033[1;33m"
         rouge = "\033[1;31m"
@@ -681,10 +685,9 @@ qtx() {
         blanc = "\033[1;37m"
         reset = "\033[0m"
 
-        # Affichage
         print ""
         print cyan "╭──────────────────────────────────────────╮"
-        print      "│          CODEX — SUIVI DU QUOTA          │"
+        print      "│       CODEX - CALCUL MANUEL              │"
         print      "╰──────────────────────────────────────────╯" reset
         print ""
 
@@ -694,16 +697,561 @@ qtx() {
 
         printf "  Budget quotidien      %s%d %%%s\n", jaune, budget, reset
         printf "  Budget conseillé      %s%d %%%s\n", vert, conseille, reset
-        printf "  Réserve de sécurité   %d %%\n", reserve
+        printf "  Marge de sécurité     %d %%\n", marge * 100
         print ""
 
-        if (total_heures <= 24) {
-            printf "  %s🚀 Dernières 24h — Marge désactivée%s\n", vert, reset
+        if (reste == 0) {
+            printf "  %s🔴 Quota épuisé%s\n", rouge, reset
+        } else if (total_heures <= 24) {
+            printf "  %s🚀 Dernières 24h - Marge désactivée%s\n", vert, reset
             printf "  %s   Quota utilisable intégralement%s\n", vert, reset
         } else {
-            printf "  %s🛑 Arrêt conseillé à  %d %% restants%s\n", rouge, objectif, reset
+            printf "  %s🛑 Arrêt conseillé à %d %% restants%s\n", rouge, objectif, reset
         }
 
         print ""
     }'
+}
+
+
+# ------------------------------------------------------------
+# QTXAUTO - Suivi automatique du quota Codex
+# Usage : qtxauto
+# Usage : qtxauto reset
+# ------------------------------------------------------------
+
+qtxauto() {
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "Erreur : Python 3 est introuvable."
+        return 1
+    fi
+
+    if ! command -v codex >/dev/null 2>&1; then
+        echo "Erreur : Codex est introuvable."
+        return 1
+    fi
+
+    python3 - "$@" <<'PYTHON'
+import os
+import sys
+import json
+import math
+import time
+import signal
+import fcntl
+import tempfile
+import subprocess
+
+from pathlib import Path
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+
+# ------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------
+
+MARGE = 0.02
+FUSEAU = ZoneInfo("Europe/Paris")
+
+DOSSIER = Path.home() / ".local" / "state" / "qtx"
+FICHIER = DOSSIER / "budget.json"
+
+VERT = "\033[1;32m"
+JAUNE = "\033[1;33m"
+ROUGE = "\033[1;31m"
+CYAN = "\033[1;36m"
+BLANC = "\033[1;37m"
+RESET = "\033[0m"
+
+
+# ------------------------------------------------------------
+# Arguments
+# ------------------------------------------------------------
+
+if sys.argv[1:] not in ([], ["reset"]):
+    sys.exit("Usage : qtxauto [reset]")
+
+forcer_reset = sys.argv[1:] == ["reset"]
+
+
+# ------------------------------------------------------------
+# Communication avec Codex
+# ------------------------------------------------------------
+
+def expiration(signum, frame):
+    raise TimeoutError("Codex ne répond pas après 20 secondes.")
+
+
+def recuperer_quotas():
+
+    processus = subprocess.Popen(
+        ["codex", "app-server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8"
+    )
+
+    def envoyer(message):
+        processus.stdin.write(json.dumps(message) + "\n")
+        processus.stdin.flush()
+
+    def recevoir(identifiant):
+
+        for ligne in processus.stdout:
+
+            try:
+                message = json.loads(ligne)
+            except json.JSONDecodeError:
+                continue
+
+            if message.get("id") != identifiant:
+                continue
+
+            if "error" in message:
+                raise RuntimeError(
+                    message["error"].get(
+                        "message",
+                        "Erreur Codex"
+                    )
+                )
+
+            return message["result"]
+
+        raise RuntimeError("Connexion à Codex interrompue.")
+
+    signal.signal(signal.SIGALRM, expiration)
+    signal.alarm(20)
+
+    try:
+        envoyer({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": {
+                    "name": "qtx",
+                    "title": "QTX",
+                    "version": "1.1.0"
+                }
+            }
+        })
+
+        recevoir(1)
+
+        envoyer({
+            "method": "initialized",
+            "params": {}
+        })
+
+        envoyer({
+            "id": 2,
+            "method": "account/rateLimits/read"
+        })
+
+        resultat = recevoir(2)
+
+        groupes = resultat.get("rateLimitsByLimitId") or {}
+
+        return (
+            groupes.get("codex")
+            or resultat.get("rateLimits")
+            or {}
+        )
+
+    finally:
+        signal.alarm(0)
+
+        if processus.poll() is None:
+            processus.terminate()
+
+            try:
+                processus.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                processus.kill()
+                processus.wait()
+
+
+try:
+    quotas = recuperer_quotas()
+
+except Exception as erreur:
+    print(f"\n{ROUGE}Erreur : {erreur}{RESET}")
+    print("Vérifie ta connexion avec : codex login status")
+    print("Alternative manuelle : qtx 73 6 5\n")
+    sys.exit(1)
+
+
+# ------------------------------------------------------------
+# Identification des quotas
+# ------------------------------------------------------------
+
+quota_5h = None
+quota_semaine = None
+
+for cle in ("primary", "secondary"):
+
+    fenetre = quotas.get(cle)
+
+    if not fenetre:
+        continue
+
+    minutes = fenetre.get("windowDurationMins")
+
+    if minutes == 300:
+        quota_5h = fenetre
+
+    elif minutes == 10080:
+        quota_semaine = fenetre
+
+
+if not quota_semaine:
+    sys.exit(
+        "Quota hebdomadaire indisponible. "
+        "Vérifie ta connexion avec codex login status."
+    )
+
+
+# ------------------------------------------------------------
+# Fonctions utilitaires
+# ------------------------------------------------------------
+
+def restant(fenetre):
+    return max(
+        0,
+        min(100, math.floor(100 - fenetre["usedPercent"]))
+    )
+
+
+def date_reset(timestamp):
+    return datetime.fromtimestamp(
+        timestamp,
+        FUSEAU
+    ).strftime("%d/%m/%Y à %Hh%M")
+
+
+def duree_restante(secondes):
+    minutes = max(0, math.ceil(secondes / 60))
+    jours, minutes = divmod(minutes, 1440)
+    heures, minutes = divmod(minutes, 60)
+
+    return f"{jours}j {heures}h {minutes:02d}min"
+
+
+def barre(pourcentage):
+
+    remplissage = round(pourcentage / 5)
+
+    if pourcentage >= 50:
+        couleur = VERT
+    elif pourcentage >= 20:
+        couleur = JAUNE
+    else:
+        couleur = ROUGE
+
+    graphique = (
+        "█" * remplissage
+        + "░" * (20 - remplissage)
+    )
+
+    return f"{couleur}{graphique}{RESET}"
+
+
+def afficher(label, valeur, couleur=BLANC):
+    print(f"  {label:<26}{couleur}{valeur}{RESET}")
+
+
+# ------------------------------------------------------------
+# Calcul du quota hebdomadaire
+# ------------------------------------------------------------
+
+maintenant = time.time()
+
+aujourdhui = datetime.fromtimestamp(
+    maintenant,
+    FUSEAU
+).date().isoformat()
+
+reset_semaine = quota_semaine.get("resetsAt")
+
+if not reset_semaine:
+    sys.exit("Date de réinitialisation indisponible.")
+
+secondes_restantes = reset_semaine - maintenant
+
+if secondes_restantes <= 0:
+    sys.exit(
+        "Quota en cours de réinitialisation. "
+        "Relance qtxauto."
+    )
+
+reste = restant(quota_semaine)
+
+derniere_journee = secondes_restantes <= 86400
+
+marge_active = 0 if derniere_journee else MARGE
+
+
+# ------------------------------------------------------------
+# Memorisation du budget quotidien
+# ------------------------------------------------------------
+
+DOSSIER.mkdir(
+    parents=True,
+    exist_ok=True,
+    mode=0o700
+)
+
+with open(DOSSIER / "budget.lock", "a") as verrou:
+
+    fcntl.flock(verrou, fcntl.LOCK_EX)
+
+    try:
+        donnees = json.loads(FICHIER.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        donnees = {}
+
+    nouveau_budget = (
+        forcer_reset
+        or donnees.get("date") != aujourdhui
+        or donnees.get("reset") != reset_semaine
+        or "debut" not in donnees
+        or "budget" not in donnees
+    )
+
+    if nouveau_budget:
+
+        periode = max(
+            1,
+            secondes_restantes / 86400
+        )
+
+        budget = math.floor(
+            reste * (1 - marge_active) / periode
+        )
+
+        donnees = {
+            "date": aujourdhui,
+            "reset": reset_semaine,
+            "debut": reste,
+            "budget": budget,
+            "heure": datetime.now(FUSEAU).strftime("%Hh%M")
+        }
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=DOSSIER,
+            delete=False
+        ) as temporaire:
+
+            json.dump(
+                donnees,
+                temporaire,
+                indent=2
+            )
+
+        os.replace(temporaire.name, FICHIER)
+
+
+# ------------------------------------------------------------
+# Calcul de la consommation quotidienne
+# ------------------------------------------------------------
+
+debut = donnees["debut"]
+budget = donnees["budget"]
+
+consomme = max(0, debut - reste)
+
+if derniere_journee:
+    budget = debut
+
+objectif = max(0, debut - budget)
+
+disponible = max(0, reste - objectif)
+
+depassement = max(0, objectif - reste)
+
+
+# ------------------------------------------------------------
+# Affichage
+# ------------------------------------------------------------
+
+print()
+print(f"{CYAN}╭──────────────────────────────────────────╮")
+print("│       CODEX - SUIVI AUTOMATIQUE          │")
+print(f"╰──────────────────────────────────────────╯{RESET}")
+print()
+
+
+# Quota 5 heures
+
+if quota_5h:
+
+    reste_5h = restant(quota_5h)
+
+    print(f"  {CYAN}QUOTA 5 HEURES{RESET}")
+    print(f"  {barre(reste_5h)}  {reste_5h} % restants")
+
+    if quota_5h.get("resetsAt"):
+
+        afficher(
+            "Réinitialisation",
+            date_reset(quota_5h["resetsAt"])
+        )
+
+        afficher(
+            "Temps restant",
+            duree_restante(
+                quota_5h["resetsAt"] - maintenant
+            )
+        )
+
+    print()
+
+
+# Quota hebdomadaire
+
+print(f"  {CYAN}QUOTA HEBDOMADAIRE{RESET}")
+
+print(f"  {barre(reste)}  {reste} % restants")
+
+afficher(
+    "Quota consommé",
+    f"{100 - reste} %"
+)
+
+afficher(
+    "Réinitialisation",
+    date_reset(reset_semaine)
+)
+
+afficher(
+    "Temps restant",
+    duree_restante(secondes_restantes)
+)
+
+print()
+
+
+# Suivi quotidien
+
+print(f"  {CYAN}SUIVI DU JOUR{RESET}")
+
+afficher(
+    "Premier relevé",
+    donnees.get("heure", "--")
+)
+
+afficher(
+    "Quota au premier relevé",
+    f"{debut} %"
+)
+
+afficher(
+    "Quota actuel",
+    f"{reste} %"
+)
+
+afficher(
+    "Budget quotidien",
+    f"{budget} %",
+    JAUNE
+)
+
+afficher(
+    "Marge de sécurité",
+    f"{round(marge_active * 100)} %"
+)
+
+afficher(
+    "Consommé depuis relevé",
+    f"{consomme} %"
+)
+
+couleur = VERT if disponible > 0 else ROUGE
+
+afficher(
+    "Encore disponible",
+    f"{disponible} %",
+    couleur
+)
+
+print()
+
+
+# Etat du budget
+
+if reste == 0:
+
+    print(
+        f"  {ROUGE}🔴 Quota hebdomadaire épuisé{RESET}"
+    )
+
+elif derniere_journee:
+
+    print(
+        f"  {VERT}🚀 Dernières 24h - Marge désactivée{RESET}"
+    )
+
+    print(
+        f"  {VERT}   Quota utilisable : {reste} %{RESET}"
+    )
+
+elif depassement > 0:
+
+    print(
+        f"  {ROUGE}🔴 Budget dépassé de "
+        f"{depassement} points{RESET}"
+    )
+
+elif disponible == 0:
+
+    print(
+        f"  {ROUGE}🛑 Budget quotidien atteint{RESET}"
+    )
+
+elif disponible <= 2:
+
+    print(
+        f"  {JAUNE}🟠 Attention, budget bientôt atteint{RESET}"
+    )
+
+else:
+
+    print(
+        f"  {VERT}🟢 Tu peux continuer{RESET}"
+    )
+
+
+# Seuil d'arret
+
+if not derniere_journee and reste > 0:
+
+    print(
+        f"  {ROUGE}🛑 Arrêt conseillé à "
+        f"{objectif} % restants{RESET}"
+    )
+
+
+# Verification du quota 5 heures
+
+if quota_5h and restant(quota_5h) == 0:
+
+    print(
+        f"  {ROUGE}⚠️ Quota de 5 heures épuisé{RESET}"
+    )
+
+print()
+
+if nouveau_budget:
+
+    print(
+        f"  {CYAN}Budget quotidien enregistré.{RESET}"
+    )
+
+    print()
+
+PYTHON
 }
