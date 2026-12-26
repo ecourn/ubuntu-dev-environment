@@ -17,7 +17,7 @@ Copiez ce bloc dans la session SSH initiale. Si `sudo -v` échoue, les autres co
 ```bash
 if sudo -v; then
   sudo apt-get update &&
-  sudo apt-get install -y git ca-certificates &&
+  sudo apt-get install -y git ca-certificates jq &&
   git clone https://github.com/ecourn/ubuntu-dev-environment.git ~/.ubuntu-dev-environment &&
   cd ~/.ubuntu-dev-environment &&
   sudo bash ./01-preparation-utilisateur/setup-ubuntu-user.sh &&
